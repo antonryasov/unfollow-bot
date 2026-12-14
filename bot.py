@@ -52,7 +52,8 @@ log = logging.getLogger("bot")
 HELP_TEXT = (
     "🤖 Бот отписывается от тех, кто не подписан на вас в ответ.\n\n"
     "Как это работает:\n"
-    "1. Войдите в свой Instagram (кнопка «Вход в Instagram»).\n"
+    "1. Войдите в свой Instagram (кнопка «Вход в Instagram»): по sessionid\n"
+    "   из браузера — рекомендуется для Render/облака, или логин/пароль.\n"
     "2. Задайте дневной лимит и интервал в «Настройках».\n"
     "3. Нажмите «Запустить отписку» — бот начнёт отписываться\n"
     "   маленькими порциями и присылать отчёты.\n\n"
@@ -289,22 +290,22 @@ async def ask_login(update: Update, context: ContextTypes.DEFAULT_TYPE, edit=Fal
     else:
         creds = db.get_credentials()
         text = (
-            "🔐 Вход в Instagram.\n\n"
-            "Отправьте логин одним сообщением\n"
-            "(или одним сообщением в формате `логин:пароль`).\n\n"
-            "🔒 Пароль хранится только на вашем сервере и не передаётся третьим сторонам. "
-            "Сообщение с паролем можно удалить из чата."
+            "🔐 Вход в Instagram. Два способа:\n\n"
+            "🍪 По sessionid — рекомендуется для Render/облака: обходит ограничения "
+            "Instagram («версия устарела», проверки, 2FA), пароль не нужен.\n\n"
+            "🔑 Логин и пароль — обычный вход с поддержкой 2FA.\n\n"
+            "🔒 Данные хранятся только на вашем сервере. Сообщение с паролем или "
+            "sessionid удаляется из чата автоматически."
         )
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ В меню", callback_data="menu")]])
+        rows = [
+            [InlineKeyboardButton("🍪 Войти по sessionid", callback_data="login:session")],
+            [InlineKeyboardButton("🔑 Логин и пароль", callback_data="login:password")],
+        ]
         if creds:
             text += "\n\nНайдены сохранённые данные входа — можно просто повторить вход:"
-            kb = InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("🔁 Повторить вход", callback_data="login:retry")],
-                    [InlineKeyboardButton("⬅️ В меню", callback_data="menu")],
-                ]
-            )
-        pending["state"] = "login"
+            rows.insert(0, [InlineKeyboardButton("🔁 Повторить вход", callback_data="login:retry")])
+        rows.append([InlineKeyboardButton("⬅️ В меню", callback_data="menu")])
+        kb = InlineKeyboardMarkup(rows)
     if edit:
         await update.callback_query.edit_message_text(text, reply_markup=kb)
     else:
@@ -363,6 +364,35 @@ async def try_login(context: ContextTypes.DEFAULT_TYPE, username, password, code
     pending["data"] = {}
     db.set_credentials(username, password)
     await notify(context, f"✅ Вход выполнен: @{rt.ig.username}\nТеперь можно запускать отписку.")
+
+
+async def try_login_sessionid(context: ContextTypes.DEFAULT_TYPE, sessionid):
+    """Вход по sessionid из браузера — обходит гейт версии, не требует пароль."""
+    rt = get_rt(context)
+    pending = context.bot_data["pending"]
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(rt.ig.login_by_sessionid, sessionid), timeout=120
+        )
+    except asyncio.TimeoutError:
+        pending["state"] = None
+        await notify(context, "⚠️ Instagram не отвечает больше 2 минут — попробуйте позже.")
+        return
+    except LoginFailed as e:
+        pending["state"] = None
+        await notify(context, f"❌ {e}")
+        return
+    except Exception as e:  # noqa: BLE001
+        pending["state"] = None
+        await notify(context, f"⚠️ Непредвиденная ошибка: {type(e).__name__}: {e}")
+        return
+    pending["state"] = None
+    pending["data"] = {}
+    db.set_credentials(rt.ig.username or "", "")  # пароль не нужен — сессия сохранена
+    await notify(
+        context,
+        f"✅ Вход по sessionid выполнен: @{rt.ig.username}\nТеперь можно запускать отписку.",
+    )
 
 
 # ------------------------------------------------------------------ статистика
@@ -590,6 +620,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await try_login(context, data.get("username", ""), data.get("password", ""), code=text)
         return
 
+    if state == "sessionid":
+        try:
+            await update.message.delete()
+        except TelegramError:
+            pass
+        await update.message.reply_text("⏳ Вхожу по sessionid… Это может занять до минуты.")
+        await try_login_sessionid(context, text)
+        return
+
     if state == "challenge":
         await update.message.reply_text(
             "Подтвердите вход в приложении Instagram, затем нажмите «🔁 Повторить вход»."
@@ -654,6 +693,29 @@ async def cb_generic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rt = get_rt(context)
     if data == "login":
         await ask_login(update, context, edit=True)
+    elif data == "login:password":
+        context.bot_data["pending"] = {"state": "login", "data": {}}
+        await query.edit_message_text(
+            "🔑 Отправьте логин одним сообщением\n"
+            "(или одним сообщением в формате логин:пароль).",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ Назад", callback_data="login")]]
+            ),
+        )
+    elif data == "login:session":
+        context.bot_data["pending"] = {"state": "sessionid", "data": {}}
+        await query.edit_message_text(
+            "🍪 Вход по sessionid:\n\n"
+            "1. Откройте instagram.com в браузере на компьютере (где вы залогинены).\n"
+            "2. Нажмите F12 → вкладка Application → Cookies → https://www.instagram.com\n"
+            "(в Firefox: F12 → Storage → Cookies).\n"
+            "3. Найдите cookie «sessionid» и скопируйте её значение целиком.\n"
+            "4. Отправьте его мне одним сообщением — сообщение будет удалено.\n\n"
+            "Подробная инструкция — в README, раздел «Вход по sessionid».",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ Назад", callback_data="login")]]
+            ),
+        )
     elif data == "login:retry":
         creds = db.get_credentials()
         if not creds:
@@ -661,7 +723,15 @@ async def cb_generic(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                           reply_markup=menu_kb())
             return
         await query.edit_message_text("⏳ Выполняю вход… Это может занять до минуты — дождитесь результата.")
-        await try_login(context, creds[0], creds[1])
+        if creds[1]:
+            await try_login(context, creds[0], creds[1])
+        else:
+            # сессия без пароля (вход по sessionid) — просто восстанавливаем её
+            ok = await asyncio.to_thread(rt.ig.restore, creds[0], creds[1])
+            if ok:
+                await notify(context, f"✅ Сессия восстановлена: @{rt.ig.username}\nМожно запускать отписку.")
+            else:
+                await notify(context, "❌ Сессия устарела — войдите заново (sessionid или пароль).")
     elif data == "login:logout":
         rt.ig.logout()
         db.clear_credentials()
