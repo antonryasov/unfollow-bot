@@ -830,6 +830,13 @@ def run_health_server():
 def main():
     db.init()
 
+    # Python 3.12+ / 3.14: asyncio.get_event_loop() больше не создаёт цикл
+    # автоматически (PTB может зваться внутри него). Создаём и назначаем сами.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
     builder = (
         Application.builder()
         .token(config.BOT_TOKEN)
