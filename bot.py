@@ -10,8 +10,10 @@
 Запуск: python bot.py
 """
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import random
 import threading
 import time
@@ -19,7 +21,7 @@ from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -81,11 +83,11 @@ def is_owner(user_id: int) -> bool:
 
 
 def owner_only(func):
-    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
         user = update.effective_user
         if user is None or not is_owner(user.id):
             return
-        return await func(update, context)
+        return await func(update, context, *args, **kwargs)
 
     return wrapper
 
@@ -164,6 +166,36 @@ def wl_kb():
             [InlineKeyboardButton("⬅️ В меню", callback_data="menu")],
         ]
     )
+
+
+async def safe_answer(query):
+    """Подтвердить нажатие кнопки, не падая при устаревшем запросе."""
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Глобальный обработчик: любая ошибка обработчика попадает сюда."""
+    err = context.error
+    if isinstance(err, BadRequest) and "message is not modified" in str(err).lower():
+        return  # повторное нажатие той же кнопки — не ошибка
+    log.error("Ошибка обработчика: %s", err, exc_info=err)
+    chat_id = None
+    if isinstance(update, Update) and update.effective_chat:
+        chat_id = update.effective_chat.id
+    elif db.get_setting("owner_id"):
+        chat_id = int(db.get_setting("owner_id"))
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id,
+                "⚠️ Произошла ошибка при обработке действия. Попробуйте ещё раз. "
+                "Если повторяется — смотрите логи сервиса.",
+            )
+        except TelegramError:
+            pass
 
 
 def get_rt(context: ContextTypes.DEFAULT_TYPE):
@@ -340,7 +372,7 @@ async def cb_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def cb_set_limit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await safe_answer(query)
     value = query.data.split(":", 1)[1]
     if value == "custom":
         context.bot_data["pending"] = {"state": "custom_limit", "data": {}}
@@ -358,7 +390,7 @@ async def cb_set_limit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def cb_set_interval(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await safe_answer(query)
     value = query.data.split(":", 1)[1]
     if value == "custom":
         context.bot_data["pending"] = {"state": "custom_interval", "data": {}}
@@ -435,8 +467,8 @@ async def cb_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def cb_wl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-    action = query.data.split(":", 1)[1]
+    await safe_answer(query)
+    action = query.data.split(":", 1)[1] if ":" in query.data else "list"
     pending = context.bot_data["pending"]
     if action == "add":
         pending["state"] = "wl_add"
@@ -473,7 +505,7 @@ async def cb_wl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def cb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await safe_answer(query)
     context.bot_data["pending"] = {"state": None, "data": {}}
     await query.edit_message_text("Главное меню:", reply_markup=menu_kb())
 
@@ -585,7 +617,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_generic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработка кнопок login:retry / login:logout / login:reenter / run / stop."""
     query = update.callback_query
-    await query.answer()
+    await safe_answer(query)
     data = query.data
     rt = get_rt(context)
     if data == "login":
@@ -750,12 +782,27 @@ async def scheduler_loop(application: Application):
 async def post_init(application: Application):
     application.bot_data["rt"] = Runtime()
     application.bot_data["pending"] = {"state": None, "data": {}}
+    tasks = []
     creds = db.get_credentials()
     if creds:
         rt: Runtime = application.bot_data["rt"]
-        ok = await asyncio.to_thread(rt.ig.restore, *creds)
-        log.info("Восстановление сессии: %s", "успех" if ok else "неудача")
-    application.create_task(scheduler_loop(application))
+
+        async def _restore():
+            try:
+                ok = await asyncio.to_thread(rt.ig.restore, *creds)
+                log.info("Восстановление сессии: %s", "успех" if ok else "неудача")
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось восстановить сессию")
+
+        # не блокируем старт бота сетевым запросом
+        tasks.append(asyncio.create_task(_restore()))
+    tasks.append(asyncio.create_task(scheduler_loop(application)))
+    application.bot_data["bg_tasks"] = tasks
+
+
+async def post_shutdown(application: Application):
+    for task in application.bot_data.get("bg_tasks", []):
+        task.cancel()
 
 
 # ============================================================ health-сервер
@@ -782,9 +829,17 @@ def run_health_server():
 
 def main():
     db.init()
-    threading.Thread(target=run_health_server, daemon=True).start()
 
-    app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
+    builder = (
+        Application.builder()
+        .token(config.BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+    )
+    api_base = os.environ.get("TELEGRAM_API_BASE", "").strip()
+    if api_base:  # например, локальный Bot API сервер (необязательно)
+        builder = builder.base_url(api_base)
+    app = builder.build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -801,9 +856,34 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_wl, pattern=r"^wl"))
     app.add_handler(CallbackQueryHandler(cb_menu, pattern=r"^menu$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)
 
-    log.info("Бот запускается…")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    # Webhook-режим включается автоматически на Render (RENDER_EXTERNAL_URL)
+    # или вручную через WEBHOOK_URL. Иначе — long polling.
+    webhook_base = (
+        os.environ.get("WEBHOOK_URL")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or ""
+    ).strip().rstrip("/")
+
+    if webhook_base:
+        url_path = config.BOT_TOKEN  # секретный путь — по нему Telegram шлёт обновления
+        secret = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(
+            config.BOT_TOKEN.encode()
+        ).hexdigest()[:32]
+        log.info("Бот запускается в webhook-режиме…")
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=config.PORT,
+            url_path=url_path,
+            webhook_url=f"{webhook_base}/{url_path}",
+            secret_token=secret,
+            allowed_updates=Update.ALL_TYPES,
+        )
+    else:
+        threading.Thread(target=run_health_server, daemon=True).start()
+        log.info("Бот запускается в polling-режиме…")
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

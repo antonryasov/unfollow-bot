@@ -1,4 +1,6 @@
 # Render Blueprint: бесплатный Web Service для Telegram-бота.
+# Режим выбирается автоматически: на Render включается webhook
+# (Render подставляет RENDER_EXTERNAL_URL), локально — long polling.
 services:
   - type: web
     name: insta-unfollow-bot
@@ -6,7 +8,6 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
-    healthCheckPath: /
     envVars:
       - key: BOT_TOKEN
         sync: false
