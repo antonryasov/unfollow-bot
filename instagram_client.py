@@ -50,35 +50,47 @@ class SafeClient(_BaseClient):
     def password_publickeys(self):
         """Ключ шифрования пароля.
 
-        Стандартная реализация instagrapi падает с
-        `TypeError: int() argument must be ... not 'NoneType'`, если Instagram
-        не прислал заголовок ig-set-password-encryption-key-id (частый случай
-        при входе с IP дата-центров, при ограничениях или запросе подтверждения).
-        Делаем повторы и понятную ошибку вместо крэша.
+        Стандартная реализация instagrapi запрашивает его через
+        GET /api/v1/qe/sync/ — этот адрес больше не отдаёт ключ (HTTP 404),
+        и instagrapi падает с `TypeError: int(...) not 'NoneType'`.
+        Ключ приходит в заголовках ответа на POST /api/v1/launcher/sync/
+        (даже если статус ответа 400 — нам нужны только заголовки).
+        Проверяем несколько вариантов и делаем повторы.
         """
+        endpoints = [
+            ("POST", "https://i.instagram.com/api/v1/launcher/sync/", "server_config_retrieval=1"),
+            ("POST", "https://i.instagram.com/api/v1/qe/sync/", "server_config_retrieval=1"),
+            ("GET", "https://i.instagram.com/api/v1/qe/sync/", None),
+        ]
+        # ключ отдаётся только на запросы с User-Agent мобильного приложения;
+        # web-сессия instagrapi (Safari) получает 403/404 без ключа
+        headers = {"User-Agent": self.user_agent}
         status = None
         for attempt in range(3):
-            resp = self.public.get("https://i.instagram.com/api/v1/qe/sync/")
-            status = resp.status_code
-            key_id = resp.headers.get("ig-set-password-encryption-key-id")
-            pub_key = resp.headers.get("ig-set-password-encryption-pub-key")
-            if key_id and pub_key:
-                try:
-                    return int(key_id), pub_key
-                except (TypeError, ValueError) as e:
-                    raise LoginFailed(
-                        f"Instagram вернул некорректный ключ шифрования: {key_id!r}"
-                    ) from e
+            for method, url, data in endpoints:
+                if method == "POST":
+                    resp = self.public.post(url, data=data, headers=headers)
+                else:
+                    resp = self.public.get(url, headers=headers)
+                status = resp.status_code
+                key_id = resp.headers.get("ig-set-password-encryption-key-id")
+                pub_key = resp.headers.get("ig-set-password-encryption-pub-key")
+                if key_id and pub_key:
+                    try:
+                        return int(key_id), pub_key
+                    except (TypeError, ValueError) as e:
+                        raise LoginFailed(
+                            f"Instagram вернул некорректный ключ шифрования: {key_id!r}"
+                        ) from e
             time.sleep(1.5 * (attempt + 1))
         raise LoginFailed(
             "Instagram не выдал ключ для шифрования пароля "
-            f"(HTTP {status}). Обычно это значит, что Instagram временно "
-            "ограничил вход с IP вашего сервера или требует подтверждения входа.\n"
+            f"(последний статус: HTTP {status}).\n"
             "Что сделать:\n"
-            "1. Откройте Instagram с телефона и подтвердите вход, если просит.\n"
-            "2. Попробуйте снова через 15–30 минут.\n"
-            "3. Если повторяется постоянно — запустите бота на домашнем ПК/VPS "
-            "или смениите IP сервера (вход с дата-центров Instagram не любит)."
+            "1. Попробуйте снова через 15–30 минут.\n"
+            "2. Откройте Instagram с телефона и подтвердите вход, если просит.\n"
+            "3. Если повторяется постоянно — запустите бота на домашнем ПК "
+            "(инструкция в README) — с домашнего IP Instagram обычно отвечает стабильнее."
         )
 
 
