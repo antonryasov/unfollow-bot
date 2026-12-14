@@ -1,13 +1,15 @@
 """Обёртка над instagrapi: вход в Instagram, поиск не-взаимных, отписка.
 
 ВАЖНО: официальный Instagram API не позволяет управлять подписками,
-поэтому используется приватный API (instagrapi). Это инструмент только
+поэтому используется приватный API (библиотека instagrapi). Это инструмент только
 для личного аккаунта владельца бота.
 """
+import json
 import logging
 import os
+import time
 
-from instagrapi import Client
+from instagrapi import Client as _BaseClient
 from instagrapi.exceptions import (
     BadPassword,
     ChallengeRequired,
@@ -42,6 +44,44 @@ class LoginFailed(Exception):
     """Не удалось войти."""
 
 
+class SafeClient(_BaseClient):
+    """Клиент instagrapi с защитой от частых сбоев при входе."""
+
+    def password_publickeys(self):
+        """Ключ шифрования пароля.
+
+        Стандартная реализация instagrapi падает с
+        `TypeError: int() argument must be ... not 'NoneType'`, если Instagram
+        не прислал заголовок ig-set-password-encryption-key-id (частый случай
+        при входе с IP дата-центров, при ограничениях или запросе подтверждения).
+        Делаем повторы и понятную ошибку вместо крэша.
+        """
+        status = None
+        for attempt in range(3):
+            resp = self.public.get("https://i.instagram.com/api/v1/qe/sync/")
+            status = resp.status_code
+            key_id = resp.headers.get("ig-set-password-encryption-key-id")
+            pub_key = resp.headers.get("ig-set-password-encryption-pub-key")
+            if key_id and pub_key:
+                try:
+                    return int(key_id), pub_key
+                except (TypeError, ValueError) as e:
+                    raise LoginFailed(
+                        f"Instagram вернул некорректный ключ шифрования: {key_id!r}"
+                    ) from e
+            time.sleep(1.5 * (attempt + 1))
+        raise LoginFailed(
+            "Instagram не выдал ключ для шифрования пароля "
+            f"(HTTP {status}). Обычно это значит, что Instagram временно "
+            "ограничил вход с IP вашего сервера или требует подтверждения входа.\n"
+            "Что сделать:\n"
+            "1. Откройте Instagram с телефона и подтвердите вход, если просит.\n"
+            "2. Попробуйте снова через 15–30 минут.\n"
+            "3. Если повторяется постоянно — запустите бота на домашнем ПК/VPS "
+            "или смениите IP сервера (вход с дата-центров Instagram не любит)."
+        )
+
+
 class InstagramService:
     def __init__(self, session_path):
         self.session_path = session_path
@@ -50,7 +90,7 @@ class InstagramService:
         self.username = None
 
     def _client(self):
-        cl = Client()
+        cl = SafeClient()
         # небольшие случайные задержки между запросами — меньше шансов
         # попасть под временный блок
         cl.delay_range = [1, 3]
@@ -64,13 +104,18 @@ class InstagramService:
             return False
         cl = self._client()
         try:
-            cl.load_settings(self.session_path)
+            with open(self.session_path, "r", encoding="utf-8") as fp:
+                settings = json.load(fp)
+            # защита от «битых» сессий: null-значения (например country_code)
+            # роняют instagrapi с TypeError — отфильтровываем, пусть берёт дефолты
+            settings = {k: v for k, v in settings.items() if v is not None}
+            cl.set_settings(settings)
             cl.login(username, password)  # при валидной сессии повторной авторизации нет
             self.cl, self.logged_in, self.username = cl, True, username
             cl.dump_settings(self.session_path)
             return True
-        except Exception as e:  # noqa: BLE001 — любой сбой сессии = обычный логин
-            log.warning("Не удалось восстановить сессию: %s", e)
+        except Exception:  # noqa: BLE001 — любой сбой сессии = обычный логин
+            log.warning("Не удалось восстановить сессию", exc_info=True)
             return False
 
     def login(self, username, password, verification_code=None):
@@ -87,7 +132,10 @@ class InstagramService:
             raise ChallengeNeeded() from e
         except BadPassword as e:
             raise LoginFailed("Неверный логин или пароль.") from e
+        except LoginFailed:
+            raise
         except Exception as e:  # noqa: BLE001
+            log.exception("Неожиданная ошибка входа Instagram")
             raise LoginFailed(f"{type(e).__name__}: {e}") from e
         cl.dump_settings(self.session_path)
         self.cl, self.logged_in, self.username = cl, True, username
