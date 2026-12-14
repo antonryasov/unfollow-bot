@@ -74,12 +74,24 @@ HELP_TEXT = (
 
 def is_owner(user_id: int) -> bool:
     if config.ALLOWED_TELEGRAM_ID:
-        return user_id == config.ALLOWED_TELEGRAM_ID
+        if user_id == config.ALLOWED_TELEGRAM_ID:
+            # запоминаем владельца — по этому id шлются служебные уведомления
+            db.set_setting("owner_id", user_id)
+            return True
+        return False
     owner = db.get_setting("owner_id")
     if not owner:
         db.set_setting("owner_id", user_id)  # первый, кто написал, становится владельцем
         return True
     return int(owner) == user_id
+
+
+def owner_chat_id():
+    """Куда слать служебные уведомления (результат входа, отчёты об отписках)."""
+    owner = db.get_setting("owner_id")
+    if owner:
+        return int(owner)
+    return config.ALLOWED_TELEGRAM_ID or None
 
 
 def owner_only(func):
@@ -93,11 +105,12 @@ def owner_only(func):
 
 
 async def notify(context: ContextTypes.DEFAULT_TYPE, text: str):
-    owner = db.get_setting("owner_id")
+    owner = owner_chat_id()
     if not owner:
+        log.warning("Уведомление не отправлено (неизвестен владелец): %s", text)
         return
     try:
-        await context.bot.send_message(int(owner), text)
+        await context.bot.send_message(owner, text)
     except TelegramError as e:
         log.warning("Не отправилось уведомление: %s", e)
 
@@ -185,8 +198,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     chat_id = None
     if isinstance(update, Update) and update.effective_chat:
         chat_id = update.effective_chat.id
-    elif db.get_setting("owner_id"):
-        chat_id = int(db.get_setting("owner_id"))
+    else:
+        chat_id = owner_chat_id()
     if chat_id:
         try:
             await context.bot.send_message(
@@ -303,7 +316,10 @@ async def try_login(context: ContextTypes.DEFAULT_TYPE, username, password, code
     rt = get_rt(context)
     pending = context.bot_data["pending"]
     try:
-        await asyncio.to_thread(rt.ig.login, username, password, code)
+        await asyncio.wait_for(
+            asyncio.to_thread(rt.ig.login, username, password, code),
+            timeout=120,
+        )
     except TwoFactorNeeded:
         pending["state"] = "2fa"
         pending["data"] = {"username": username, "password": password}
@@ -326,6 +342,22 @@ async def try_login(context: ContextTypes.DEFAULT_TYPE, username, password, code
     except LoginFailed as e:
         pending["state"] = None
         await notify(context, f"❌ Не удалось войти: {e}\nПроверьте логин/пароль и попробуйте снова.")
+        return
+    except asyncio.TimeoutError:
+        pending["state"] = None
+        await notify(
+            context,
+            "⚠️ Instagram не отвечает больше 2 минут — вход прерван.\n"
+            "Попробуйте ещё раз позже (/login).",
+        )
+        return
+    except Exception as e:  # noqa: BLE001 — любая другая ошибка должна быть видна
+        pending["state"] = None
+        await notify(
+            context,
+            f"⚠️ Непредвиденная ошибка входа: {type(e).__name__}: {e}\n"
+            f"Попробуйте ещё раз (/login).",
+        )
         return
     pending["state"] = None
     pending["data"] = {}
@@ -531,7 +563,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.delete()
             except TelegramError:
                 pass
-            await update.message.reply_text("⏳ Выполняю вход…")
+            await update.message.reply_text("⏳ Выполняю вход… Это может занять до минуты — дождитесь результата.")
             await try_login(context, username.strip(), password)
         else:
             pending["state"] = "password"
@@ -548,7 +580,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except TelegramError:
             pass
         username = pending["data"].get("username", "")
-        await update.message.reply_text("⏳ Выполняю вход…")
+        await update.message.reply_text("⏳ Выполняю вход… Это может занять до минуты — дождитесь результата.")
         await try_login(context, username, text)
         return
 
@@ -628,7 +660,7 @@ async def cb_generic(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("Сохранённых данных нет — войдите заново.",
                                           reply_markup=menu_kb())
             return
-        await query.edit_message_text("⏳ Выполняю вход…")
+        await query.edit_message_text("⏳ Выполняю вход… Это может занять до минуты — дождитесь результата.")
         await try_login(context, creds[0], creds[1])
     elif data == "login:logout":
         rt.ig.logout()
