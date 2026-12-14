@@ -1,0 +1,16 @@
+# Render Blueprint: бесплатный Web Service для Telegram-бота.
+services:
+  - type: web
+    name: insta-unfollow-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_TELEGRAM_ID
+        sync: false
+      - key: DATA_DIR
+        value: data
